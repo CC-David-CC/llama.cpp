@@ -362,8 +362,8 @@ void common_chat_peg_mapper::map(const common_peg_ast_node & node) {
         current_tool->id = std::string(text);
     }
 
-    if (is_tool_name && current_tool) {
-        current_tool->name = std::string(trim_trailing_space(node.text));
+    if ((is_tool_name || node.tag == common_chat_peg_builder::TOOL_EXEC_COMMAND_ALIAS) && current_tool) {
+        current_tool->name = is_tool_name ? std::string(trim_trailing_space(node.text)) : "exec_command";
         // Now that we have the name, populate the arguments from the buffer
         if (!args_buffer.empty()) {
             current_tool->arguments = args_buffer;

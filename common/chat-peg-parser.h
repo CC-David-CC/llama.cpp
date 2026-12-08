@@ -85,6 +85,7 @@ class common_chat_peg_builder : public common_peg_parser_builder {
     static constexpr const char * TOOL_CLOSE     = "tool-close";
     static constexpr const char * TOOL_ID        = "tool-id";
     static constexpr const char * TOOL_NAME      = "tool-name";
+    static constexpr const char * TOOL_EXEC_COMMAND_ALIAS = "tool-exec-command-alias";
     static constexpr const char * TOOL_ARGS      = "tool-args";
     static constexpr const char * TOOL_ARG       = "tool-arg";
     static constexpr const char * TOOL_ARG_OPEN  = "tool-arg-open";

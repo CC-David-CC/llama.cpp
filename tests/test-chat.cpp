@@ -9676,6 +9676,51 @@ static void test_chat_session() {
 }
 
 // Qwen4 writes "<think>" + reasoning + "</think>" + content with no separators
+static void test_qwen4_exec_command_alias() {
+    auto tmpls = read_templates("models/templates/Qwen4-35B-A3B.jinja");
+    const common_chat_tool shell = {
+        "exec_command", "Run a shell command",
+        R"({"type":"object","properties":{"cmd":{"type":"string"}},"required":["cmd"]})",
+    };
+    const std::string alias = "<tool_call>\n<function=exec>\n<parameter=cmd>\nprintf ok\n</parameter>\n</function>\n</tool_call>";
+    const std::string args = R"({"cmd":"printf ok"})";
+
+    common_chat_templates_inputs inputs;
+    inputs.messages = { message_user };
+    inputs.tools = { shell };
+    inputs.enable_thinking = false;
+    inputs.reasoning_format = COMMON_REASONING_FORMAT_AUTO;
+
+    for (auto mode : { COMMON_CHAT_TOOL_CHOICE_AUTO, COMMON_CHAT_TOOL_CHOICE_REQUIRED }) {
+        inputs.tool_choice = mode;
+        common_chat_session session(tmpls.get(), nullptr, inputs);
+        assert_contains(session.grammar(), "exec_command");
+        assert_not_contains(session.grammar(), "\"exec\"");
+        for (size_t i = 0; i + 1 < alias.size(); ++i) {
+            assert_equals(true, session.feed(common_chat_input(alias.substr(i, 1))).tool_calls.empty());
+        }
+        assert_msg_equals(simple_assist_msg("", "", "exec_command", args),
+                          session.finish(common_chat_input(alias.substr(alias.size() - 1))));
+    }
+
+    inputs.tool_choice = COMMON_CHAT_TOOL_CHOICE_AUTO;
+    common_chat_session quoted(tmpls.get(), nullptr, inputs);
+    assert_equals(true, quoted.finish(common_chat_input("```xml\n" + alias + "\n```")).tool_calls.empty());
+
+    common_chat_session incomplete(tmpls.get(), nullptr, inputs);
+    assert_equals(true, incomplete.finish(common_chat_input(alias.substr(0, alias.size() - 1))).tool_calls.empty());
+
+    auto exact = shell;
+    exact.name = "exec";
+    inputs.tools.push_back(exact);
+    common_chat_session declared(tmpls.get(), nullptr, inputs);
+    assert_msg_equals(simple_assist_msg("", "", "exec", args), declared.finish(common_chat_input(alias)));
+
+    inputs.tools = { special_function_tool };
+    common_chat_session undeclared(tmpls.get(), nullptr, inputs);
+    assert_equals(true, undeclared.finish(common_chat_input(alias)).tool_calls.empty());
+}
+
 static void test_qwen4_chat_session() {
     LOG_DBG("%s\n", __func__);
     auto tmpls = read_templates("models/templates/Qwen4-35B-A3B.jinja");
@@ -10076,6 +10121,7 @@ int main(int argc, char ** argv) {
         test_prompt_parts();
         test_chat_session();
         test_qwen4_chat_session();
+        test_qwen4_exec_command_alias();
         test_chat_json_depth();
         test_reasoning_budget_tokens_per_request();
         test_reasoning_budget_message_per_request();

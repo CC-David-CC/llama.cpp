@@ -1,5 +1,7 @@
 #include "parsers.h"
 
+#include <algorithm>
+
 common_chat_params common_chat_params_init_qwen3_coder(const common_chat_template &          tmpl,
                                                               const autoparser::generation_params & inputs) {
     common_chat_params data;
@@ -116,6 +118,11 @@ common_chat_params common_chat_params_init_qwen3_coder(const common_chat_templat
             auto tool_calls = p.choice();
 
             auto tool_choice = p.choice();
+            std::optional<common_peg_parser> exec_alias;
+            const bool can_alias_exec = compact_think && inputs.tool_choice.allows("exec_command") &&
+                std::none_of(inputs.tools.begin(), inputs.tools.end(), [](const json & tool) {
+                    return tool.contains("function") && tool.at("function").value("name", "") == "exec";
+                });
             foreach_function(inputs.tools, [&](size_t tool_index, const json & tool) {
                 const auto & function = tool.at("function");
                 std::string  name     = function.at("name");
@@ -172,6 +179,11 @@ common_chat_params common_chat_params_init_qwen3_coder(const common_chat_templat
                 auto opener = p.tool_open("<function=" + p.tool_name(p.literal(name)) + ">");
                 auto body   = p.literal("\n") + p.tool_args(args) + p.tool_close(p.literal("</function>\n"));
 
+                if (can_alias_exec && name == "exec_command") {
+                    auto alias_name = p.tag(common_chat_peg_builder::TOOL_EXEC_COMMAND_ALIAS, p.literal("exec"));
+                    exec_alias = p.tool(p.tool_open("<function=" + alias_name + ">") + body);
+                }
+
                 tool_choice |= p.rule("tool-" + std::to_string(tool_index), p.tool(opener + body));
 
                 if (is_qwen3_coder) {
@@ -191,7 +203,15 @@ common_chat_params common_chat_params_init_qwen3_coder(const common_chat_templat
             // stop the content before them
             auto content_end = (p.literal("\n\n") + starts) | (p.literal("\n") + starts) | starts;
 
-            return generation_prompt + (reasoning << p.content(p.until(content_end)) << p.repeat(tool_calls, min_calls, 1));
+            auto output = p.content(p.until(content_end)) << p.repeat(tool_calls, min_calls, 1);
+            if (exec_alias) {
+                // Recover a complete leading call and keep the sampler on the declared spelling.
+                auto recovered = p.atomic(p.space() + p.token("<tool_call>") + p.literal("\n") +
+                                          *exec_alias + p.token("</tool_call>")) + p.space() + more;
+                auto canonical = p.rule("qwen-tool-output", output);
+                output = p.gbnf(recovered | canonical, "qwen-tool-output");
+            }
+            return generation_prompt + (reasoning << output);
         }
 
         // Content only parser

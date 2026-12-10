@@ -163,7 +163,10 @@ struct task_result_state {
         bool filter_tool_calls = false);
 };
 
+struct server_webos_usage;
+
 struct server_task {
+    std::shared_ptr<server_webos_usage> webos_usage;
     int id = -1; // to be filled by server_queue
 
     // TODO @ngxson : remove this field and implement a mapping task_id -> idx in the response_reader

@@ -7,6 +7,7 @@
 #include "server-decision.h"
 #include "server-http.h"
 #include "server-task.h"
+#include "server-webos-usage.h"
 #include "server-queue.h"
 #include "server-realtime.h"
 #include "server-schema.h"
@@ -386,7 +387,7 @@ struct server_slot {
     }
 
     bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, const std::vector<common_adapter_lora_info> & lora_new) {
-        bool res = prompt_cache.load(prompt, tokens, lora_new, ctx_tgt, ctx_dft, id);
+        bool res = prompt_cache.load(prompt, tokens, lora_new, ctx_tgt, ctx_dft, id, &usage_ram_restore);
         if (!res) {
             SLT_WRN(*this, "%s", "failed to load prompt from cache\n");
         }
@@ -426,6 +427,13 @@ struct server_slot {
     std::unique_ptr<server_realtime_slot> rt;
 
     server_slot_stats stats;
+    bool usage_ram_restore = false;
+
+    void checkpoint_usage() {
+        if (task && task->webos_usage) {
+            task->webos_usage->checkpoint(stats.n_prompt_cached, stats.n_prompt_processed, stats.n_gen, usage_ram_restore);
+        }
+    }
 
     // accepted tokens per draft position
     // not in server_slot_stats to avoid copying to every task result
@@ -686,6 +694,16 @@ struct server_slot {
     void release() {
         if (is_processing()) {
             GGML_ASSERT(task);
+            if (std::getenv("WEBOS_USAGE_SOCKET") && task->type == SERVER_TASK_TYPE_COMPLETION) {
+                SLT_INF(*this, "webos usage finish native=%s cached=%" PRIu64 " evaluated=%" PRIu64 " accepted=%" PRIu64 " ram=%d\n",
+                        task->params.oaicompat_cmpl_id.c_str(), (uint64_t) stats.n_prompt_cached,
+                        (uint64_t) stats.n_prompt_processed, (uint64_t) stats.n_gen, (int) usage_ram_restore);
+            }
+            if (task->webos_usage) {
+                checkpoint_usage();
+                task->webos_usage->finish(stop == STOP_TYPE_NONE ? "cancelled" : stop == STOP_TYPE_LIMIT ? "length" : "stop");
+            }
+            usage_ram_restore = false;
 
             SLT_INF(*this, "stop processing: n_tokens = %d, truncated = %d\n", prompt.n_tokens(), truncated);
 
@@ -2130,6 +2148,10 @@ private:
         // reset server kill-switch counter
         n_empty_consecutive = 0;
 
+        if (std::getenv("WEBOS_USAGE_SOCKET") && slot.task->type == SERVER_TASK_TYPE_COMPLETION) {
+            SLT_INF(slot, "webos usage start native=%s metered=%d\n", slot.task->params.oaicompat_cmpl_id.c_str(),
+                    (int) (slot.task->webos_usage != nullptr));
+        }
         SLT_INF(slot, "processing task, is_child = %d\n", slot.task->is_child());
         return true;
     }
@@ -2325,6 +2347,11 @@ private:
     }
 
     void send_error(const server_slot & slot, const std::string & error, const enum error_type type = ERROR_TYPE_SERVER) {
+        if (slot.task && slot.task->webos_usage) {
+            slot.task->webos_usage->checkpoint(slot.stats.n_prompt_cached, slot.stats.n_prompt_processed,
+                                               slot.stats.n_gen, slot.usage_ram_restore);
+            slot.task->webos_usage->finish("failed");
+        }
         send_error(slot.task->id, error, type, slot.task->n_tokens(), slot.n_ctx);
     }
 
@@ -4421,6 +4448,7 @@ private:
 
                         metrics_queue_prompt(n_tokens_out);
                         slot.stats.n_prompt_processed += n_tokens_out;
+                        slot.checkpoint_usage();
                         slot.stats.update_prompt_last();
 
                         // add the mtmd chunk to cache
@@ -4863,6 +4891,7 @@ private:
             const int64_t t_now = ggml_time_us();
 
             slot.stats.n_gen += 1;
+            slot.checkpoint_usage();
 
             if (slot.stats.n_gen == 1) {
                 slot.stats.update_prompt_last();
@@ -5025,6 +5054,7 @@ private:
                 }
 
                 slot.stats.n_gen += 1;
+                slot.checkpoint_usage();
 
                 if (!process_token(result, slot)) {
                     slot.print_timings();
@@ -5116,6 +5146,9 @@ private:
         }
 
         metrics_queue_prompt(n_prompt_tokens);
+        for (auto & slot : slots) {
+            if (slot.task && slot.task->webos_usage) { slot.checkpoint_usage(); }
+        }
 
         if (has_output) {
             // the context is already synchronized, so the timings are correct
@@ -5348,6 +5381,8 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
         }
 
         // tasks.reserve(inputs.size()); // TODO: this is inaccurate due to child tasks
+        const std::string binding = json_value(data, "prompt_cache_key", std::string());
+        const bool metered = binding.rfind("pcc-meter-v2.", 0) == 0;
 
         for (size_t i = 0; i < inputs.size(); i++) {
             server_task task = server_task(type);
@@ -5370,6 +5405,20 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             task.params.res_type          = res_type;
             task.params.oaicompat_cmpl_id = completion_id;
             task.params.oaicompat_model   = meta->model_name;
+            if (metered) {
+                if (inputs.size() != 1 || task.params.n_cmpl != 1) {
+                    res->error(format_error_response("A metered request must have a single completion", ERROR_TYPE_INVALID_REQUEST));
+                    return res;
+                }
+                int status = 503;
+                task.webos_usage = server_webos_usage::authorize(binding, completion_id, task.n_tokens(),
+                                                                task.params.n_predict, status);
+                if (!task.webos_usage) {
+                    res->error({{"code",status},{"type","worker_authorization"},{"message",
+                                status == 402 ? "Available credit does not cover this request." : "Worker authorization unavailable."}});
+                    return res;
+                }
+            }
 
             // prepare child tasks
             if (task.params.n_cmpl > 1) {
@@ -6023,6 +6072,7 @@ void server_routes::init_routes() {
             meta->chat_params,
             files,
             session);
+        if (body.contains("prompt_cache_key")) { body_parsed["prompt_cache_key"] = body["prompt_cache_key"]; }
         return handle_completions_impl(
             req,
             SERVER_TASK_TYPE_COMPLETION,

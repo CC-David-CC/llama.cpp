@@ -2592,6 +2592,12 @@ Response:
 }
 ```
 
+## WebOS worker accounting
+
+This fork can authorize and meter a WebOS generation on Linux. Set `WEBOS_USAGE_SOCKET` to the local usage companion's Unix socket and `WEBOS_USAGE_DIRECTORY` to its private, persistent journal. The trusted gateway supplies the signed spending authorization. The worker tokenizes the prompt and obtains a grant before dispatch. A missing grant stops the metered request.
+
+The terminal record includes the prefix kept in the slot, the prefix restored from the host prompt cache, newly evaluated input and accepted output. The journal contains execution IDs and counters. The service journal independently records each completion's native ID at admission and release. The companion delivers final records to the gateway. An interrupted process's last periodic checkpoint is a lower bound on its work.
+
 ## API errors
 
 `llama-server` returns errors in the same format as OAI: https://github.com/openai/openai-openapi
